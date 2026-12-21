@@ -262,6 +262,112 @@ def playwright_download_xlsx(dest_dir: Path) -> Path:
         raise RuntimeError("Failed to capture export after multiple attempts. See [download] logs above.")
 
 
+def _rows_to_df(rows):
+    """Build a DataFrame from raw rows. Header = first row (in the top 50) containing a
+    'county' cell, else the first non-empty row. Returns None if nothing usable."""
+    header_idx = None
+    for i, row in enumerate(rows[:50]):
+        if any("county" in str(v).strip().lower() for v in row):
+            header_idx = i
+            break
+    if header_idx is None:
+        for i, row in enumerate(rows):
+            if any(str(v).strip() for v in row):
+                header_idx = i
+                break
+    if header_idx is None:
+        return None
+    header = [str(h).strip() for h in rows[header_idx]]
+    df = pd.DataFrame(rows[header_idx + 1 :], columns=header)
+    df = df.loc[:, df.columns != ""]
+    if not df.empty:
+        blank = df.apply(lambda col: col.astype(str).str.strip().eq(""))
+        df = df.loc[~blank.all(axis=1)].reset_index(drop=True)
+    return df
+
+
+def _pick_best_sheet(candidates):
+    """candidates: list of (sheet_name, df). Prefer a sheet with a County column,
+    then the one with the most rows."""
+    best = None
+    for name, df in candidates:
+        if df is None:
+            continue
+        has_county = any("county" in str(c).lower() for c in df.columns)
+        key = (has_county, len(df))
+        if best is None or key > best[0]:
+            best = (key, name, df)
+    if best is None:
+        raise RuntimeError("No non-empty sheets found in workbook.")
+    print(f"[loader] using sheet {best[1]!r} (county column: {best[0][0]}, rows: {best[0][1]})")
+    return best[2]
+
+
+def read_xls_best_sheet(path: Path) -> pd.DataFrame:
+    import xlrd
+
+    try:
+        book = xlrd.open_workbook(str(path), ignore_workbook_corruption=True)
+    except TypeError:  # older xlrd without that kwarg
+        book = xlrd.open_workbook(str(path))
+    print(
+        "[loader] xlrd sheets: "
+        + ", ".join(f"{s.name!r} ({s.nrows}x{s.ncols}, visibility={s.visibility})" for s in book.sheets())
+    )
+    candidates = []
+    for sheet in book.sheets():
+        if sheet.nrows == 0:
+            continue
+        rows = [[sheet.cell_value(r, c) for c in range(sheet.ncols)] for r in range(sheet.nrows)]
+        candidates.append((sheet.name, _rows_to_df(rows)))
+    return _pick_best_sheet(candidates)
+
+
+def read_excel_best_sheet(path: Path, engine: str) -> pd.DataFrame:
+    sheets = pd.read_excel(path, engine=engine, sheet_name=None, header=None)
+    print("[loader] sheets: " + ", ".join(f"{n!r} {d.shape}" for n, d in sheets.items()))
+    candidates = [
+        (n, _rows_to_df(d.fillna("").values.tolist())) for n, d in sheets.items() if not d.empty
+    ]
+    return _pick_best_sheet(candidates)
+
+
+def convert_with_libreoffice(path: Path) -> Optional[Path]:
+    """Last-resort converter for odd legacy XLS files. Needs LibreOffice installed."""
+    import shutil
+    import subprocess
+
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice:
+        print("[loader] LibreOffice not installed; skipping conversion fallback")
+        return None
+    outdir = path.parent / "converted"
+    outdir.mkdir(exist_ok=True)
+    try:
+        subprocess.run(
+            [soffice, "--headless", "--convert-to", "xlsx", "--outdir", str(outdir), str(path)],
+            check=True, capture_output=True, timeout=180,
+        )
+    except Exception as e:
+        print(f"[loader] LibreOffice conversion failed: {type(e).__name__}: {e}")
+        return None
+    out = outdir / (path.stem + ".xlsx")
+    return out if out.exists() else None
+
+
+def save_debug_copy(src: Path):
+    """Keep the raw download so the workflow can upload it as an artifact on failure."""
+    import shutil
+
+    try:
+        d = Path("debug_download")
+        d.mkdir(exist_ok=True)
+        shutil.copy2(src, d / src.name)
+        print(f"[debug] saved raw download to {d / src.name}")
+    except Exception as e:
+        print(f"[debug] could not save debug copy: {type(e).__name__}: {e}")
+
+
 def load_dataframe_from_file(path: Path) -> pd.DataFrame:
     """
     Robust loader for KY SOS export:
@@ -313,57 +419,36 @@ def load_dataframe_from_file(path: Path) -> pd.DataFrame:
     # 2) XLSX-like (zip) -> openpyxl
     if looks_like_zip(b) or path.suffix.lower() in (".xlsx", ".xlsm", ".xltx", ".xltm"):
         print("[loader] Detected XLSX zip or xlsx-like; using openpyxl")
-        return pd.read_excel(path, engine="openpyxl")
+        return read_excel_best_sheet(path, "openpyxl")
 
-    # 3) Legacy XLS (OLE/BIFF) -> xlrd DIRECT (bypass pandas)
+    # 3) Legacy XLS (OLE/BIFF) -> xlrd (all sheets), then LibreOffice conversion
     if looks_like_ole(b) or path.suffix.lower() == ".xls":
-        print("[loader] Detected legacy XLS; using xlrd (direct)")
+        print("[loader] Detected legacy XLS; using xlrd (all sheets)")
         try:
-            import xlrd  # 1.2.0
-
-            book = xlrd.open_workbook(str(path))
-            sheet = book.sheet_by_index(0)
-
-            # Extract rows
-            rows = []
-            for r in range(sheet.nrows):
-                rows.append([sheet.cell_value(r, c) for c in range(sheet.ncols)])
-
-            if not rows:
-                raise RuntimeError("XLS appears empty.")
-
-            # Use first non-empty row as header
-            header_row_idx = 0
-            while header_row_idx < len(rows) and all(
-                (str(v).strip() == "" for v in rows[header_row_idx])
-            ):
-                header_row_idx += 1
-
-            header = [str(h).strip() for h in rows[header_row_idx]]
-            data = rows[header_row_idx + 1 :]
-
-            # If the header looks binary garbage, try the next row as header
-            if len(header) == 1 and len("".join(header)) > 100:
-                if header_row_idx + 1 < len(rows):
-                    header = [str(h).strip() for h in rows[header_row_idx + 1]]
-                    data = rows[header_row_idx + 2 :]
-
-            df = pd.DataFrame(data, columns=header)
-
-            # Drop fully-empty columns that happen in BIFF exports
-            df = df.dropna(axis=1, how="all")
-
-            # Normalize column names
-            df.columns = [str(c).strip() for c in df.columns]
-            return df
+            return read_xls_best_sheet(path)
         except Exception as e:
-            print(f"[loader] xlrd direct failed: {type(e).__name__}: {e}")
-            # fall through to other attempts
+            print(f"[loader] xlrd failed: {type(e).__name__}: {e}")
+
+        converted = convert_with_libreoffice(path)
+        if converted:
+            try:
+                print("[loader] Reading LibreOffice-converted xlsx")
+                return read_excel_best_sheet(converted, "openpyxl")
+            except Exception as e:
+                print(f"[loader] converted file failed: {type(e).__name__}: {e}")
+
+        if looks_like_ole(b):
+            # A real OLE file must never fall through to the CSV guesser: it "succeeds"
+            # with latin-1 and returns binary garbage as column names.
+            raise RuntimeError(
+                f"{path.name} is a legacy XLS but no sheet with data could be read. "
+                "See [loader] lines above and the debug_download artifact."
+            )
 
     # 4) Try openpyxl as last Excel attempt (rare mislabeled files)
     try:
         print("[loader] Trying openpyxl as fallback")
-        return pd.read_excel(path, engine="openpyxl")
+        return read_excel_best_sheet(path, "openpyxl")
     except Exception as e:
         print(f"[loader] openpyxl fallback failed: {type(e).__name__}: {e}")
 
@@ -528,8 +613,19 @@ def main():
         print(f"Downloaded: {master_path.name}")
 
         print("Reading and splitting by County…")
-        df = load_dataframe_from_file(master_path)
-        groups = split_by_county(df)
+        try:
+            df = load_dataframe_from_file(master_path)
+            if df.empty:
+                save_debug_copy(master_path)
+                print(
+                    "::warning::Export has a header but zero data rows; "
+                    "leaving existing county files untouched."
+                )
+                return
+            groups = split_by_county(df)
+        except Exception:
+            save_debug_copy(master_path)
+            raise
 
         if not groups:
             print("No county groups found—nothing to upload.")
